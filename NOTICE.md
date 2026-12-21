@@ -1,7 +1,8 @@
 # Third-party notices
 
 `miner404/patch.py` and the SEARCH/REPLACE edit request text in `miner404/prompts.py` come from a
-project released under the MIT License below.
+project released under the MIT License below. So do the draft review text and the step notes in
+`miner404/prompts.py`, `miner404/pipeline.py` and `miner404/versions.py`.
 
 MIT License
 
