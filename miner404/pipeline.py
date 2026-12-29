@@ -23,7 +23,7 @@ from openai.types.responses import Response, ResponseInputParam
 from openai.types.responses.response_create_params import ResponseCreateParamsBase
 from witness_client import ExchangePending, RenderOptions, RenderRejected, RenderUnavailable, WitnessError
 
-from . import angle, camera, chooser, compare, geocost, lean, lenient, likeness, measure_own, patch, pitch_view, photo, prompts, texcost
+from . import angle, camera, chooser, compare, geocost, lean, lenient, likeness, measure_own, patch, photo, pitch_view, prompts, texcost
 from .tiltpick import add_mid_tilt
 from .codefix import fix_module
 from .powfix import fix_unary_pow
@@ -1313,7 +1313,7 @@ class Pipeline:
         rivals = min(finished, LAST_FINALS) - 1
         if not self.plan.last_pick or rivals < 1:
             return ()
-        return (self.lean_hold(), *self.last_hold(len(PICK_ANGLES) * (rivals + 2)))
+        return self.last_hold(len(PICK_ANGLES) * (rivals + 2))
 
     @staticmethod
     def lean_hold() -> float:
@@ -2201,7 +2201,7 @@ class Pipeline:
             views = range(len(PICK_ANGLES)) if self.plan.terra_picks else PICK_VIEWS
             self.pick_hold = tuple(self.worst(self.pick_call(0, b"", b"", view)) for view in views) * 2 * (self.plan.lines - 1)
             if self.plan.last_pick:
-                self.pick_hold = (*self.last_hold(len(PICK_ANGLES) * (self.plan.lines + 1)), self.lean_hold())
+                self.pick_hold = self.last_hold(len(PICK_ANGLES) * (self.plan.lines + 1))
         lines, notes = [], []
         paths = self.plan.line_paths or (self.plan.steps[:apart],) * self.plan.lines
         numbers = self.plan.line_numbers or range(self.plan.lines)
@@ -2263,7 +2263,7 @@ class Pipeline:
             turned = (view in LAST_TURNED) != bool(turn)
             calls = [self.last_ask(request_id + 10 * number + 2 * view + turn, first.shots[view], second.shots[view], view)
                      for number, (first, second) in enumerate(pair[::-1] if turned else pair for pair in pairs)]
-            if not self.budget.allows_hard([self.lean_hold(), *self.last_hold(later),
+            if not self.budget.allows_hard([*self.last_hold(later),
                                             *(self.worst(call, call.max_output_tokens) for call in calls)]):
                 break
             for known, gap in zip(gaps, map(shown_gap, self.run_stage(pool, calls)), strict=True):
@@ -2455,7 +2455,7 @@ class Pipeline:
         while waiting and not self.renderer.over(CHAIN_ROOM):
             calls, sent, bases = [], [], {}
             for number, step in waiting:
-                hold = (*(self.worst(call, call.max_output_tokens) for call in calls), self.lean_hold(),
+                hold = (*(self.worst(call, call.max_output_tokens) for call in calls),
                         *self.last_hold(len(PICK_ANGLES) * (len(finals) + len(calls) + 2)))
                 call = self.final_call(REWRITE_BASE * (index + 1) + number, step, parent, hold)
                 if call is not None:
@@ -2871,8 +2871,23 @@ def by_camera(pipeline: Pipeline, source: str | None, image: bytes) -> str | Non
 
 
 def lean_pick(pipeline: Pipeline, source: str | None, image: bytes) -> str | None:
+    # A camera pass may already have replaced the conditional tilt with a constant.
+    # Rebuild only the generated wrapper. Keep the delivered source as the fallback.
+    template = source
+    fixed = None
+    if source and lean.at_angle(source, 0) is None:
+        at = source.rfind(lean.BAKE)
+        begin = source.rfind(_TILT.splitlines()[0], 0, at)
+        if at < 0 or begin < 0:
+            return source
+        tail = source[begin + len(_TILT.splitlines()[0]):at].strip()
+        match = re.fullmatch(r"root\.rotation\.x = (\d+) \* Math\.PI / 180;", tail)
+        if tail and not match:
+            return source
+        fixed = int(match[1]) if match else 0
+        template = source[:begin] + _TILT + "  " + source[at:]
     try:
-        level = lean.at_angle(source, 0) if source else None
+        level = lean.at_angle(template, 0) if source else None
         if level is None:
             return source
         size_sheet = pipeline.renderer.render(level, LEAN_SIZE_VIEW)
@@ -2880,17 +2895,21 @@ def lean_pick(pipeline: Pipeline, source: str | None, image: bytes) -> str | Non
         if above and lean.kind(size_sheet) == "mid":
             if not lean.same(pipeline.renderer.render(source, LEAN_VIEW), pipeline.renderer.render(level, LEAN_VIEW)):
                 return source
-            picked = lean.at_angle(source, lean.MID_ABOVE)
+            picked = lean.at_angle(template, lean.MID_ABOVE)
             pipeline.renderer.render(picked, FRONT_JUDGE)
             return picked
         options = lean.angles(size_sheet)
         if not options:
             return source
-        modules = {a: lean.at_angle(source, a) for a in options}
+        modules = {a: lean.at_angle(template, a) for a in options}
         sheets = {a: pipeline.renderer.render(modules[a], LEAN_VIEW) for a in lean.order(source, options)}
         shipped = pipeline.renderer.render(source, LEAN_VIEW)
         base = next((a for a, sheet in sheets.items() if lean.same(shipped, sheet)), None)
-        options = lean.order(source, lean.upward(options, base))
+        if fixed is not None and base is None and tuple(options) == lean.LOW_ANGLES:
+            options = [a for a in options if a >= fixed]
+        else:
+            options = lean.upward(options, base)
+        options = lean.order(source, options)
         if len(options) < 2:
             pipeline.lean_asked = base
             return source
@@ -2899,12 +2918,13 @@ def lean_pick(pipeline: Pipeline, source: str | None, image: bytes) -> str | Non
                    text=lean.schema(len(options)), hard=True)
         if not pipeline.fits_hard(ask):
             ask.max_output_tokens = LEAN_LOW_MAX_OUTPUT
+        if not pipeline.fits_hard(ask):
+            return source
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="miner404") as pool:
             reply = pipeline.run_stage(pool, [ask])[0]
         if reply is None:
             return source
-        chosen = pitch_view.choose(lean, reply.output_text, options, top)
-        picked, pipeline.lean_asked = modules[chosen], chosen
+        picked = modules[pitch_view.choose(lean, reply.output_text, options, top)]
         pipeline.renderer.render(picked, FRONT_JUDGE)
         return picked
     except (APIConnectionError, CallFailed, WitnessError, ExchangePending, RenderUnavailable):
@@ -2913,38 +2933,7 @@ def lean_pick(pipeline: Pipeline, source: str | None, image: bytes) -> str | Non
         return source
 
 
-def joined_lean(pipeline: Pipeline, source: str | None, picked: str | None, image: bytes) -> str | None:
-    try:
-        level = lean.at_angle(source, 0) if source else None
-        target = likeness.photo_shot(image) if level is not None and pipeline.lean_asked is not None else None
-        if target is None or camera.kind(pipeline.renderer.render(level, LEAN_SIZE_VIEW)) != "tall":
-            return picked
-        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="miner404") as pool:
-            above = pipeline.photo_above(pool)
-        was = likeness.look(pipeline.renderer.render(level, FRONT_JUDGE), target)
-        if was is None:
-            return picked
-        best, most = level, likeness.LEAST
-        for step in likeness.STEPS:
-            turned = lean.at_angle(source, step)
-            try:
-                now = likeness.look(pipeline.renderer.render(turned, FRONT_JUDGE), target)
-            except RenderRejected:
-                continue
-            if now is None:
-                continue
-            value = likeness.worth(likeness.gains(step, was, now), step, pipeline.lean_asked, above)
-            if value > most:
-                best, most = turned, value
-        return best
-    except (APIConnectionError, CallFailed, WitnessError, ExchangePending, RenderUnavailable):
-        raise
-    except Exception:
-        return picked
-
-
-def run(image: bytes, seed: int, calls: ModelCalls, renderer: Renderer, plan: StagePlan) -> str | None:
-    pipeline = Pipeline(image, seed, calls, renderer)
+def prepare_source(pipeline: Pipeline, image: bytes, plan: StagePlan) -> str | None:
     try:
         source = pipeline.run_stages(plan)
     except RendersGivenUp:
@@ -2964,10 +2953,21 @@ def run(image: bytes, seed: int, calls: ModelCalls, renderer: Renderer, plan: St
         return pipeline.best_version(posed)
     source = add_mid_tilt(source, image, lambda untilted: pipeline.renderer.render(untilted, MID_TILT_VIEW),
                           (APIConnectionError, CallFailed, WitnessError, ExchangePending, RenderUnavailable))
-    picked = lean_pick(pipeline, source, image)
-    if likeness.OTHER_PHOTOS and not lean.from_above(image):
-        picked = joined_lean(pipeline, source, picked, image)
-    return pipeline.best_version(picked)
+    return pipeline.best_version(source)
+
+
+def run(image: bytes, seed: int, calls: ModelCalls, renderer: Renderer, plan: StagePlan) -> str | None:
+    pipeline = Pipeline(image, seed, calls, renderer)
+    hold = pipeline.lean_hold()
+    reserved = pipeline.budget.reserve_hard(hold)
+    try:
+        source = prepare_source(pipeline, image, plan)
+    finally:
+        if reserved:
+            pipeline.budget.release(hold)
+    return lean_pick(pipeline, source, image)
+
+
 
 
 ROUND_COST = {("gpt-6-astra", "high"): (494, 10313), ("gpt-6.2-sol", "xhigh"): (10712, 9125), ("gpt-6.2-sol", "high"): (748, 9575)}
