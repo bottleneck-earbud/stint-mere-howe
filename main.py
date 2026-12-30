@@ -16,6 +16,7 @@ from PIL import Image
 import miner404.picker
 from miner404.pipeline import run
 import miner404.versions
+from miner404 import compact_pipeline, compact_versions
 
 __all__ = ["generate"]
 
@@ -25,7 +26,10 @@ SMALLER = run, miner404.versions.ABOVE_PLANS[miner404.versions.BELOW]
 
 
 def writer_for(image: bytes) -> tuple[Callable[..., str | None], Any]:
-    if Image.open(BytesIO(image)).size == LARGE:
+    size = Image.open(BytesIO(image)).size
+    if size == (1024, 1024):
+        return compact_pipeline.run, compact_versions.ABOVE_PLANS[compact_versions.BELOW]
+    if size == LARGE:
         return run, miner404.versions.plan_for(image)
     return SMALLER
 

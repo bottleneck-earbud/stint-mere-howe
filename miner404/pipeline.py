@@ -23,7 +23,7 @@ from openai.types.responses import Response, ResponseInputParam
 from openai.types.responses.response_create_params import ResponseCreateParamsBase
 from witness_client import ExchangePending, RenderOptions, RenderRejected, RenderUnavailable, WitnessError
 
-from . import angle, camera, chooser, compare, geocost, lean, lenient, likeness, measure_own, patch, photo, pitch_view, prompts, texcost
+from . import angle, camera, chooser, compare, geocost, lean, lenient, likeness, measure_own, outline, patch, pitch_view, photo, prompts, texcost
 from .tiltpick import add_mid_tilt
 from .codefix import fix_module
 from .powfix import fix_unary_pow
@@ -173,6 +173,7 @@ MID_TILT_VIEW = RenderOptions(thetas=(0, 0, 0, 0, 0), phis=(0, -10, -20, -30, -4
 FRONT_JUDGE = RenderOptions(thetas=(30, 330, 0, 0), phis=(0, 0, 15, -30), img_size=1024, gap=0, bg_color="ffffff",
                             lighting="neutral")
 LEAN_VIEW = replace(FRONT_JUDGE, img_size=512)
+LEVEL_VIEW = replace(FRONT_JUDGE, thetas=(0,), phis=(0,), img_size=384)
 LEAN_SIZE_VIEW = RenderOptions(thetas=(0, 90), phis=(0, 0), img_size=256, cam_radius=80.0, cam_fov_deg=0.93, gap=0, bg_color="ffffff",
                                lighting="neutral")
 LEAN_ID = 9962
@@ -822,6 +823,7 @@ class Step:
     patch: bool = False
     info: tuple[str, ...] = ()
     nudge: str = ""
+    if_off: str = ""
     gate_views: int = 2
     anew: bool = False
     numbered: bool = False
@@ -1008,6 +1010,13 @@ def normalize(source: str, wrapper: str = WRAPPER) -> str:
     return inner + "\n" + wrapper
 
 
+def repeat_signal(found: dict) -> bool:
+    text = " ".join(str(x)[:300] for x in found.get("weaknesses", ())[:6]).lower()
+    words = r"\b(?:repeat\w*|symmetr\w*|asymmetr\w*|mirrored|spacing|spaced|intervals?|count|rows?|columns?|rhythm|patterned|slats?|spokes?|stripes?|ribs|teeth|treads|rungs|petals|loops|studs|buttons|slots|holes|panels|fins|segments|prongs|spindles|pickets|pleats|ridges|grooves|bands|rails|pairs?|matching|parallel)\b"
+    numbered = r"\b(?:two|three|four|five|six|seven|eight|nine|ten|several|multiple|fewer|many|\d{1,2})\s+(?:[a-z]+[ -]){0,2}[a-z]+s\b"
+    return bool(re.search(words, text) or re.search(numbered, text))
+
+
 class Pipeline:
     def __init__(self, image: bytes, seed: int, calls: ModelCalls, renderer: Renderer) -> None:
         self.image = image
@@ -1039,6 +1048,10 @@ class Pipeline:
         self.end_others: list[Candidate] = []
         self.end_reserve = 0.0
         self.oc_prev: dict[str, int] = {}
+        self.repeat_hint = False
+        self.second_even = False
+        self.review_split = False
+        self.sol_changed = False
         self.gate_notes = ""
         self.fixed_views = 0
         self.cut = False
@@ -1265,6 +1278,8 @@ class Pipeline:
     def draft_review_notes(self, pool: ThreadPoolExecutor, draft: Candidate, offset: int = 0, optional: bool = False) -> str:
         found = self.draft_notes_each(pool, {draft.name: draft}, [draft.name], offset, prompts.DRAFT_REVIEW_USER,
                                       self.plan.draft_review_call, optional).get(draft.name) or {}
+        if offset == 1 and not optional:
+            self.repeat_hint = repeat_signal(found)
         lines = [f"- {text.strip()[:300]}" for text in found.get("weaknesses", []) if text.strip()]
         return prompts.DRAFT_REVIEW.format(notes="\n".join(lines)) if lines else ""
 
@@ -1410,11 +1425,40 @@ class Pipeline:
         return tuple(self.worst(self.rewrite_call(0, *step.rewrites[0], parent, "", step.nudge, step.patch, numbered=step.numbered), FAN_OUTPUT[step.rewrites[0][0]])
                      for step in steps)
 
-    def outranks(self, parent: Candidate, child: Candidate, least: float) -> bool:
+    def outranks(self, parent: Candidate, child: Candidate, least: float, *, tolerate: bool = False) -> bool:
         if compare.WORTH is None or min(len(parent.shots), len(child.shots)) < len(PICK_ANGLES):
             return True
         with compare.AT_ONCE:
-            return (least < 0 and self.ratings_left(child.shots) < UNDO_RATINGS) or self.rated_above("rate", child.shots, parent.shots, least)
+            return (least < 0 and self.ratings_left(child.shots) < UNDO_RATINGS) or self.rated_above("rate", child.shots, parent.shots, -0.25 if tolerate else least)
+
+    def second_sol_choice(self, parent: Candidate, child: Candidate, kept: bool, *, split_first: bool = False) -> bool:
+        if (compare.WORTH is None or min(len(parent.shots), len(child.shots)) < len(PICK_ANGLES)
+                or child.unfinished or self.renderer.over(CHAIN_ROOM)):
+            return kept
+        try:
+            if Image.open(io.BytesIO(self.image)).size != (1328, 1328):
+                return kept
+            with compare.AT_ONCE:
+                reserve = BASE_RATINGS + UNDO_RATINGS + len(self.plan.fan) + 2 * chooser.GLANCE_KEPT
+                for shots in (parent.shots, child.shots):
+                    if not self.ratings_left(shots) >= reserve + 6:
+                        return kept
+                def choose(rater):
+                    if not rater.fits_pair(parent.shots, child.shots):
+                        return kept
+                    gap = rater.rate(child.shots) - rater.rate(parent.shots)
+                    if abs(gap) < compare.UNSURE and rater.exact is not None and tuple(child.shots) != tuple(parent.shots):
+                        gap = rater.exact("rate", child.shots, parent.shots)
+                    if split_first:
+                        # The fast score is cached during the full ensemble evaluation.
+                        first = rater.glance(child.shots) - rater.glance(parent.shots)
+                        if not (math.isfinite(first) and math.isfinite(gap)):
+                            return kept
+                        return not (gap < -compare.UNSURE and gap < first - compare.UNSURE)
+                    return gap > 0 if -float("inf") < gap < float("inf") else kept
+                return self.with_rater(choose)
+        except (compare.RaterFailed, ValueError, OSError):
+            return kept
 
     def judge_pick(self, pool: ThreadPoolExecutor, parent: Candidate, child: Candidate, request_id: int, index: int = 0,
                    views: int = 2, max_output: int = GATE_MAX_OUTPUT, strong: bool = False, least: float | None = None) -> bool:
@@ -1427,7 +1471,14 @@ class Pipeline:
         own = self.closer(parent, child)
         verdict = own or self.asked_gate(pool, parent, child, request_id, index, views, max_output)
         if strong:
-            kept = (verdict is None or verdict.gap > -LATE_DROP) and (least is None or self.outranks(parent, child, least))
+            tolerate = (request_id == 9060 and least == 0.0 and not child.unfinished
+                        and Image.open(io.BytesIO(self.image)).size == (1328, 1328))
+            kept = (verdict is None or verdict.gap > -LATE_DROP) and (
+                least is None or self.outranks(parent, child, least, tolerate=tolerate))
+            if request_id == 9050:
+                self.review_split = bool(kept and verdict and not own and not self.sol_changed
+                                         and not (self.repeat_hint and self.second_even)
+                                         and len(verdict.gaps) == 2 and min(verdict.gaps) < 0 < max(verdict.gaps))
             self.gate_notes = gate_notes(verdict.notes, kept) if least is not None and verdict is not None else ""
             return kept
         if verdict is None:
@@ -1439,6 +1490,20 @@ class Pipeline:
         kept = bool(gaps) and verdict.gap >= least
         if child.unfinished:
             kept = len(gaps) >= views and min(gaps) >= 0 and sum(gaps) > 0
+        if (request_id == 9022 and kept and not own and len(gaps) == views == 2
+                and verdict.gap == 0 and min(gaps) < 0 < max(gaps)
+                and not self.second_sol_choice(parent, child, kept, split_first=True)):
+            self.gate_notes = ""
+            return False
+        if request_id == 9032:
+            self.second_even = len(gaps) == 2 and verdict.gap == 0
+            if (not own and len(gaps) == views == 2
+                    and (not kept or (self.second_even and not self.repeat_hint))):
+                chosen = self.second_sol_choice(parent, child, kept)
+                if chosen != kept:
+                    self.sol_changed = True
+                    self.gate_notes = ""
+                    return chosen
         self.gate_notes = gate_notes(verdict.notes, kept)
         return kept
 
@@ -1669,6 +1734,9 @@ class Pipeline:
 
     def rewrite_call(self, request_id: int, model: str, effort: str, parent: Candidate, focus: str = "", extra: str = "",
                      patch_edit: bool = False, anew: bool = False, numbered: bool = False, close: bool = False) -> Call:
+        if (request_id == 500 and self.repeat_hint and self.second_even
+                and Image.open(io.BytesIO(self.image)).size == (1328, 1328)):
+            extra += '\n\nCheck the most visually important repeated or mirrored structure in the target. Locate the first and last visible members, compare their thickness with the intervening gaps, then infer the count and pitch. Adjust the shared construction and its end connections together. Do not infer extra copies on the visible face from reflections or texture. If there is no repeated structure, check the two extreme attachment points of the largest secondary part. Preserve accurate surfaces elsewhere.'
         painted = len(parent.paints) == len(parent.views) and bool(parent.paints)
         shown = parent.paints if painted else parent.views
         try:
@@ -1981,13 +2049,15 @@ class Pipeline:
 
 
     def read_text(self, pool: ThreadPoolExecutor) -> str:
+        plain = Image.open(io.BytesIO(self.image)).size == (1328, 1328)
+        self.organic = plain
         content = [{"type": "input_text", "text": prompts.TR_USER}, self.target, *self.closeup]
         first = [{"type": "input_text", "text": prompts.TR_USER + prompts.TR_KIND}, self.target, *self.closeup]
         call = Call(TEXT_READ_ID, SOL, prompts.TR_SYSTEM, first, "high", 16384, text=prompts.tr_kind_schema())
         try:
             reply = self.run_stage(pool, [call])[0]
             found = json.loads(reply.output_text) if reply is not None else {"texts": []}
-            self.organic = found.get("kind") == "soft_or_organic"
+            self.organic = plain or found.get("kind") == "soft_or_organic"
             items = found["texts"]
         except (ValueError, TypeError, KeyError, AttributeError):
             return ""
@@ -2099,6 +2169,13 @@ class Pipeline:
             self.best_so_far = winner.source
             return self.fitted_last(winner, plan)
 
+    def outline_off(self, draft: Candidate) -> bool:
+        try:
+            front = self.renderer.render(draft.source, LEVEL_VIEW)
+        except (RenderRejected, RenderUnavailable, WitnessError, ExchangePending):
+            return True
+        return outline.off(self.image, front) and outline.plainer(self.image, front)
+
     def shown(self, source: str) -> bytes | None:
         try:
             front = self.renderer.render(source, LEAN_VIEW)
@@ -2131,7 +2208,6 @@ class Pipeline:
             best = chooser.chosen(versions, self.shown, lambda kind, one, other, least: self.rated_above(kind, shots(one), shots(other), least),
                                   lambda front: self.with_rater(lambda rater: rater.glance(shots(front))), self.runs_fast,
                                   lambda: not self.renderer.over(CHOICE_ROOM) and self.ratings_left(shots(front)) >= BASE_RATINGS)
-        self.rater = None
         return source if _flagged(best) and not _flagged(source) else best
 
     def runs_fast(self, source: str) -> bool:
@@ -2212,6 +2288,8 @@ class Pipeline:
             self.gate_notes = self.draft_review_notes(pool, draft, line)
             survivors = [draft]
             for index, step in enumerate(path):
+                if step.if_off and self.outline_off(draft):
+                    step = replace(step, nudge=step.nudge + step.if_off)
                 guarded = step.rewrites and (line or self.plan.own_edits)
                 if self.renderer.over(CHAIN_ROOM) or (guarded and not self.late_edit_fits(step, survivors[0])):
                     break
@@ -2482,6 +2560,12 @@ class Pipeline:
     def final_call(self, request_id: int, step: Step, parent: Candidate, hold: tuple[float, ...] = (), later: bool = False,
                    followed: bool = False, close: bool = False) -> Call | None:
         extra = (self.gate_notes if "gate" in step.info else "") + step.nudge
+        if request_id == 600 and self.review_split and Image.open(io.BytesIO(self.image)).size == (1328, 1328):
+            extra = extra.replace("Finish the two or three biggest of them completely",
+                                  "Finish only the largest clearly supported corrections")
+            extra += (" Before moving or reshaping a part, locate a visible boundary or attachment in the photo"
+                      " that contradicts the model. Keep the geometry when the difference could be lighting or paint."
+                      " Check that each correction leaves the adjacent parts attached and preserves their overlap order.")
         asks = self.gate_reserve(step.gate_views, LATE_ASK_OUTPUT)
         held = (*self.after_late_edit(step.gate_views), *hold)
         tokens = len(parent.raw) / MODULE_CHARS_PER_TOKEN
@@ -2870,6 +2954,30 @@ def by_camera(pipeline: Pipeline, source: str | None, image: bytes) -> str | Non
         return None
 
 
+def local_lean(pipeline: Pipeline, shipped: bytes, sheets: dict[int, bytes], options: list[int]) -> int | None:
+    rater = pipeline.rater
+    if rater is None:
+        return None
+    with compare.AT_ONCE:
+        first = judge_shots(shipped)
+        result = None
+        highest = None
+        for angle in sorted(options):
+            if lean.same(shipped, sheets[angle]):
+                continue
+            views = judge_shots(sheets[angle])
+            if not rater.fits_pair(first, views):
+                return None
+            if highest is None:
+                highest = rater.rate(first)
+            score = rater.rate(views)
+            if not (math.isfinite(highest) and math.isfinite(score)):
+                return None
+            if score > highest:
+                highest, result = score, angle
+        return result
+
+
 def lean_pick(pipeline: Pipeline, source: str | None, image: bytes) -> str | None:
     # A camera pass may already have replaced the conditional tilt with a constant.
     # Rebuild only the generated wrapper. Keep the delivered source as the fallback.
@@ -2920,17 +3028,25 @@ def lean_pick(pipeline: Pipeline, source: str | None, image: bytes) -> str | Non
             ask.max_output_tokens = LEAN_LOW_MAX_OUTPUT
         if not pipeline.fits_hard(ask):
             return source
-        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="miner404") as pool:
-            reply = pipeline.run_stage(pool, [ask])[0]
-        if reply is None:
-            return source
-        picked = modules[pitch_view.choose(lean, reply.output_text, options, top)]
+        if above and tuple(sorted(options)) == lean.TALL_ANGLES:
+            chosen = local_lean(pipeline, shipped, sheets, options)
+            if chosen is None:
+                return source
+            picked = modules[chosen]
+        else:
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="miner404") as pool:
+                reply = pipeline.run_stage(pool, [ask])[0]
+            if reply is None:
+                return source
+            picked = modules[pitch_view.choose(lean, reply.output_text, options, top)]
         pipeline.renderer.render(picked, FRONT_JUDGE)
         return picked
     except (APIConnectionError, CallFailed, WitnessError, ExchangePending, RenderUnavailable):
         raise
     except Exception:
         return source
+
+
 
 
 def prepare_source(pipeline: Pipeline, image: bytes, plan: StagePlan) -> str | None:
@@ -2966,8 +3082,6 @@ def run(image: bytes, seed: int, calls: ModelCalls, renderer: Renderer, plan: St
         if reserved:
             pipeline.budget.release(hold)
     return lean_pick(pipeline, source, image)
-
-
 
 
 ROUND_COST = {("gpt-6-astra", "high"): (494, 10313), ("gpt-6.2-sol", "xhigh"): (10712, 9125), ("gpt-6.2-sol", "high"): (748, 9575)}
